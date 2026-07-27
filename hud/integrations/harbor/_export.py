@@ -1,52 +1,19 @@
-"""Harbor integration: load Harbor task dirs as a Taskset; export HUD tasks to Harbor.
+"""Export HUD tasks to self-contained Harbor task folders.
 
-Harbor task structure (terminal-bench layout)::
-
-    task_name/
-    ├── instruction.md          # agent prompt
-    ├── task.toml               # config: timeouts, metadata, resources
-    ├── environment/Dockerfile  # container the agent runs in
-    ├── tests/test.sh           # verification -> writes reward.txt
-    └── solution/               # optional (ignored)
-
-:func:`load` parses a task dir (or a dataset of them) into rows sharing one
-env name per distinct ``environment/`` build context — no codegen, no
-roundtrip. Like every row, the result is runnable
-once a placement is supplied (``runtime=Runtime(url)`` against a served substrate
-today). Providers receive the row being placed, so a docker provider that
-builds and runs each row's ``environment/`` image is the named follow-up —
-expressible without engine changes.
-
-:func:`export` is the reverse direction: turn a HUD task source into
-self-contained Harbor task folders (``task.toml`` + ``instruction.md`` +
-``environment/`` + ``tests/test.sh``). Convertible iff the env's capabilities
-are ``ssh``/``mcp`` only (Harbor is shell-centric; ``rfb``/``cdp`` don't map).
-
-Export lifecycle mapping (HUD setup/evaluate → Harbor image/verifier):
-
-* The env's build context is copied into ``environment/`` and a ``hud_entrypoint.sh``
-  is baked in as the image ENTRYPOINT (Harbor overrides CMD with ``sleep infinity``).
-  At container start it serves the env control channel (``hud serve``) and runs the
-  task's **setup** (``hud task start``), which parks the paused run on the env so a
-  later connection can grade it, then ``exec "$@"`` into the container command.
-* The agent then works in the container and writes its answer to ``answer_file``.
-* ``tests/test.sh`` runs the task's **evaluate** (``hud task grade``) against the
-  parked run and writes the reward to ``/logs/verifier/reward.txt``.
-
-The exported task grades over the HUD control channel, so it is *not* a
-harness-agnostic Harbor task — it depends on the baked ENTRYPOINT serving that
-channel.
+The reverse direction: a HUD task source becomes ``task.toml`` +
+``instruction.md`` + ``environment/`` + ``tests/test.sh``. Convertible iff
+the env's capabilities are ``ssh``/``mcp`` only (Harbor is shell-centric;
+``rfb``/``cdp`` don't map). The exported image bakes an ENTRYPOINT that
+serves the env control channel and runs the task's setup, parking the run so
+``tests/test.sh`` can grade it over the channel — so it depends on that
+ENTRYPOINT, not on a Harbor-native verifier.
 """
 
 from __future__ import annotations
 
-import hashlib
 import json
-import logging
-import re
+import shlex
 import shutil
-import tomllib
-from dataclasses import dataclass
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
@@ -57,13 +24,11 @@ from hud.eval import Task, Taskset
 if TYPE_CHECKING:
     from collections.abc import Callable
 
-LOGGER = logging.getLogger(__name__)
-
 #: Capability protocols that map onto Harbor's shell/tool model.
 ALLOWED_PROTOCOLS = ("ssh", "mcp")
 
-#: Where the agent writes its final answer (the contract between the instruction
-#: and the verifier). Matches the Workspace default guest path.
+#: Where the agent writes its final answer (the contract between the
+#: instruction and the verifier). Matches the Workspace default guest path.
 DEFAULT_ANSWER_FILE = "/workspace/answer.txt"
 
 #: Port the in-container env control channel is served on.
@@ -73,131 +38,6 @@ CONTROL_PORT = 8765
 _BUILD_CONTEXT_IGNORE = shutil.ignore_patterns(
     "__pycache__", "*.pyc", ".git", ".venv", "venv", "*.egg-info", ".pytest_cache"
 )
-
-
-# ─── load: Harbor dirs -> Taskset ──────────────────────────────────────
-
-
-def detect(path: str | Path) -> bool:
-    """True when *path* is a Harbor task dir or a dataset of them."""
-    root = Path(path)
-    if _is_harbor_task(root):
-        return True
-    if root.is_dir():
-        return any(_is_harbor_task(d) for d in root.iterdir() if d.is_dir())
-    return False
-
-
-def load(path: str | Path) -> Taskset:
-    """Load a Harbor task dir (or dataset dir) into a :class:`Taskset`.
-
-    One row per task dir (``id`` = the dir name, ``task.toml`` ``[metadata]``
-    as columns); rows share one env name per distinct ``environment/`` build
-    context (content-hashed), derived from the dataset name.
-    """
-    root = Path(path).resolve()
-    if _is_harbor_task(root):
-        task_dirs = [root]
-        dataset_name = root.parent.name
-    else:
-        task_dirs = sorted(d for d in root.iterdir() if d.is_dir() and _is_harbor_task(d))
-        dataset_name = root.name
-    if not task_dirs:
-        raise ValueError(f"no Harbor tasks found in {path}")
-
-    parsed = [task for task_dir in task_dirs if (task := _parse_task(task_dir)) is not None]
-    if not parsed:
-        raise ValueError(f"all Harbor tasks under {path} failed to parse")
-    if len(parsed) < len(task_dirs):
-        LOGGER.warning(
-            "skipped %d Harbor task(s) that failed to parse", len(task_dirs) - len(parsed)
-        )
-
-    groups: dict[str, list[_HarborTask]] = {}
-    for harbor_task in parsed:
-        groups.setdefault(harbor_task.env_hash, []).append(harbor_task)
-    sorted_groups = sorted(groups.values(), key=lambda group: -len(group))
-
-    base_name = _slugify(dataset_name)
-    tasks: list[Task] = []
-    for idx, group in enumerate(sorted_groups, start=1):
-        env_name = base_name if len(sorted_groups) == 1 else f"{base_name}-g{idx}"
-        tasks.extend(Task(env=env_name, id=harbor_task.task_id) for harbor_task in group)
-    return Taskset(base_name, tasks)
-
-
-def _slugify(name: str) -> str:
-    """A valid env name (lowercase ``[a-z0-9-]``) from a dataset dir name."""
-    normalized = re.sub(r"[^a-z0-9-]", "", name.strip().lower().replace(" ", "-").replace("_", "-"))
-    return re.sub(r"-+", "-", normalized).strip("-") or "harbor"
-
-
-def _read_task_config(task_dir: Path) -> dict[str, Any] | None:
-    try:
-        return tomllib.loads((task_dir / "task.toml").read_text("utf-8"))
-    except (OSError, tomllib.TOMLDecodeError):
-        return None
-
-
-def _task_has_instruction(task_dir: Path, config: dict[str, Any]) -> bool:
-    """A task carries its instruction at the root (single-step) or under each
-    ``steps/<name>/`` directory declared by a ``[[steps]]`` array (multi-step).
-    A multi-step task has no root ``instruction.md``, so both forms count."""
-    return (task_dir / "instruction.md").is_file() or bool(config.get("steps"))
-
-
-def _is_harbor_task(path: Path) -> bool:
-    if not path.is_dir() or not (path / "task.toml").exists():
-        return False
-    config = _read_task_config(path)
-    if config is None:
-        # An unparseable task.toml still identifies a single-step task by its
-        # root instruction.md; a multi-step task can only be told apart via the
-        # config, so drop it when the config is unreadable.
-        return (path / "instruction.md").is_file()
-    return _task_has_instruction(path, config)
-
-
-def _hash_directory(path: Path) -> str:
-    """Content-hash a directory for grouping tasks by identical environments."""
-    hasher = hashlib.sha256()
-    if not path.exists():
-        return "empty"
-    for file_path in sorted(path.rglob("*")):
-        if file_path.is_file():
-            hasher.update(str(file_path.relative_to(path)).encode())
-            hasher.update(file_path.read_bytes())
-    return hasher.hexdigest()[:16]
-
-
-@dataclass(frozen=True, slots=True)
-class _HarborTask:
-    """One parsed Harbor task dir."""
-
-    task_id: str
-    config: dict[str, Any]
-    env_hash: str
-
-
-def _parse_task(task_dir: Path) -> _HarborTask | None:
-    config = _read_task_config(task_dir)
-    if config is None:
-        # Unparseable config degrades gracefully for a single-step task (kept
-        # with an empty config); a multi-step task needs the config to be read.
-        if not (task_dir / "instruction.md").is_file():
-            LOGGER.warning("failed to parse task.toml in %s", task_dir)
-            return None
-        LOGGER.warning("failed to parse task.toml in %s; using empty config", task_dir)
-        config = {}
-    elif not _task_has_instruction(task_dir, config):
-        LOGGER.warning("no instruction.md and no [[steps]] in %s", task_dir)
-        return None
-    env_dir = task_dir / "environment"
-    return _HarborTask(
-        task_id=task_dir.name,
-        config=config,
-        env_hash=_hash_directory(env_dir) if env_dir.exists() else "no-env",
-    )
 
 
 # ─── export: HUD tasks -> Harbor task folders ───────────────────────────
@@ -262,17 +102,27 @@ set -u
 hud serve env:env --port {port} &
 
 # Wait for the control channel to accept connections (python is always present).
+# A container that never serves, or a task that will not start, is broken
+# infrastructure — failing here is honest, where continuing would let the
+# verifier score the run 0 as though the agent had simply failed.
 python3 -c 'import socket, sys, time
 port = int(sys.argv[1])
 for _ in range(120):
     try:
         socket.create_connection(("127.0.0.1", port), 0.5).close()
-        break
+        sys.exit(0)
     except OSError:
-        time.sleep(0.5)' {port} || true
+        time.sleep(0.5)
+sys.exit(1)' {port} || {{
+    echo "hud: control channel never came up on port {port}" >&2
+    exit 1
+}}
 
 # Run the task setup phase and park the run for grading.
-hud task start '{task}' --args '{args_json}' --url tcp://127.0.0.1:{port} >/dev/null 2>&1 || true
+hud task start {task} --args {args_json} --url tcp://127.0.0.1:{port} || {{
+    echo "hud: task setup failed; refusing to run the agent against an unset task" >&2
+    exit 1
+}}
 
 exec "$@"
 """
@@ -286,7 +136,7 @@ mkdir -p /logs/verifier
 ANSWER_FILE='{answer_file}'
 [ -f "$ANSWER_FILE" ] || : > "$ANSWER_FILE"
 
-if hud task grade '{task}' --args '{args_json}' --answer-file "$ANSWER_FILE" \\
+if hud task grade {task} --args {args_json} --answer-file "$ANSWER_FILE" \\
     --url tcp://127.0.0.1:{port} > /logs/verifier/reward.txt 2> /logs/verifier/grade.err; then
     :
 else
@@ -365,6 +215,7 @@ def _write_environment(
     task_dir: Path,
     source_dir: Path,
     dockerfile: Path,
+    taskset_file: Path | None,
     task: str,
     args: dict[str, Any],
     out_root: Path,
@@ -375,9 +226,24 @@ def _write_environment(
         shutil.rmtree(env_out)
     shutil.copytree(source_dir, env_out, ignore=_make_ignore(out_root))
 
-    # Drop any copied taskset files and the source Dockerfile name we don't use.
-    for stale in env_out.glob("*.json*"):
-        stale.unlink()
+    # Drop the copied taskset file itself — and only that: a build context may
+    # legitimately need its own JSON (package.json, tsconfig.json), and a
+    # ``.py`` source stays because the exported image serves it.
+    if taskset_file is not None:
+        copied = env_out / taskset_file.name
+        if copied.is_file():
+            copied.unlink()
+    dockerignore = env_out / ".dockerignore"
+    if dockerignore.is_file():
+        # The task's ignore rules were written for its own build; they must
+        # not exclude the entrypoint this export generates (re-including a
+        # path needs its own rule — a directory rule does not cover it).
+        dockerignore.write_text(
+            dockerignore.read_text("utf-8") + "\n!hud_entrypoint.sh\n",
+            encoding="utf-8",
+            newline="\n",
+        )
+
     for name in ("Dockerfile.hud", "dockerfile"):
         leftover = env_out / name
         if leftover.exists() and leftover.name != "Dockerfile":
@@ -386,7 +252,11 @@ def _write_environment(
     _write_text(env_out / "Dockerfile", _adapt_env_dockerfile(dockerfile.read_text("utf-8")))
     _write_text(
         env_out / "hud_entrypoint.sh",
-        _ENTRYPOINT_SH.format(port=CONTROL_PORT, task=task, args_json=json.dumps(args)),
+        _ENTRYPOINT_SH.format(
+            port=CONTROL_PORT,
+            task=shlex.quote(task),
+            args_json=shlex.quote(json.dumps(args)),
+        ),
     )
 
 
@@ -398,6 +268,13 @@ async def export(
     timeout_sec: float = 600.0,
 ) -> list[Path]:
     """Export HUD tasks from *source* into Harbor task folders under *out_dir*.
+
+    The task's setup runs twice: once here, to capture ``instruction.md``,
+    and again inside the exported container at boot, where the run that gets
+    graded is parked. A task whose setup is not deterministic for its args
+    (randomized challenges, per-run state) will therefore grade a different
+    run than the one whose prompt was captured — such tasks need their
+    randomness moved into ``args`` before export.
 
     *source* is either a **tasks file** (``.json`` / ``.jsonl`` of ``{env, task,
     args}`` entries) or a ``.py`` file/dir exposing ``Task``s. One folder is
@@ -448,14 +325,22 @@ async def export(
             _harbor_task_toml(slug, task.id, task.args, timeout_sec),
         )
 
-        _write_environment(task_dir, source_dir, dockerfile, task.id, task.args, out)
+        _write_environment(
+            task_dir,
+            source_dir,
+            dockerfile,
+            src if src.is_file() and src.suffix in (".json", ".jsonl") else None,
+            task.id,
+            task.args,
+            out,
+        )
 
         _write_text(
             task_dir / "tests" / "test.sh",
             _TEST_SH.format(
                 port=CONTROL_PORT,
-                task=task.id,
-                args_json=json.dumps(task.args),
+                task=shlex.quote(task.id),
+                args_json=shlex.quote(json.dumps(task.args)),
                 answer_file=answer_file,
             ),
         )
@@ -463,13 +348,3 @@ async def export(
         created.append(task_dir)
 
     return created
-
-
-__all__ = [
-    "ALLOWED_PROTOCOLS",
-    "CONTROL_PORT",
-    "DEFAULT_ANSWER_FILE",
-    "detect",
-    "export",
-    "load",
-]
