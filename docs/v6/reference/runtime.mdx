@@ -123,6 +123,12 @@ DockerRuntime(image=None, *, port=8765, run_args=(), runtime_config=None)
 - **`run_args`** - extra `docker run` flags, e.g. `["--gpus", "all"]` or `["-e", "KEY=VAL"]`.
 - **`runtime_config`** - a `RuntimeConfig` (image, resources) for finer control.
 
+Containers start with `--security-opt seccomp=unconfined --security-opt
+systempaths=unconfined`. A `Workspace` sandboxes with bubblewrap *inside* the
+container, and Docker's default seccomp profile plus masked `/proc` block the
+nested namespaces it needs - without them an environment that isolates
+elsewhere silently would not here.
+
 ### `ModalRuntime`
 
 ```python

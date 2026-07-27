@@ -157,6 +157,15 @@ def _modal_image_from_uri(modal: Any, image_uri: str) -> Any:
     return modal.Image.from_registry(image_uri)
 
 
+#: Security relaxations an env container needs to sandbox inside itself.
+_ENV_CONTAINER_SECURITY_ARGS = (
+    "--security-opt",
+    "seccomp=unconfined",
+    "--security-opt",
+    "systempaths=unconfined",
+)
+
+
 class LocalRuntime:
     """The local provider: serve a fresh env per rollout, in this process.
 
@@ -480,6 +489,11 @@ class DockerRuntime:
         out, _ = await _docker(
             "run",
             "--detach",
+            # A workspace sandboxes with bubblewrap inside the container, and
+            # Docker's default seccomp profile plus masked /proc block the
+            # nested user/mount/proc namespaces it needs — without these an
+            # env that isolates elsewhere silently would not here.
+            *_ENV_CONTAINER_SECURITY_ARGS,
             *self.run_args,
             *resource_args,
             "--publish",
@@ -900,6 +914,7 @@ class HUDRuntime:
     def __init__(self, *, run_timeout: float = 3600.0, runtime_url: str | None = None) -> None:
         self.run_timeout = run_timeout
         self.runtime_url = runtime_url
+        self._warned_unsupported_config = False
 
     async def run(
         self,
@@ -928,7 +943,30 @@ class HUDRuntime:
         from hud.settings import settings as sdk_settings
 
         if task.runtime_config is not None:
-            raise ValueError("HUDRuntime does not support task runtime_config yet")
+            # The lease resolves the env by name: a stamped image is
+            # provenance and rides along. Declared cpu/memory are best-effort
+            # on the platform's substrate (warned once, not fatal — loaders
+            # stamp them on every row), but a GPU or explicit limits change
+            # what the task *is*; running without them would grade a
+            # different environment than declared.
+            resources = task.runtime_config.resources
+            if (resources is not None and resources.gpu is not None) or (
+                task.runtime_config.limits is not None
+                and task.runtime_config.limits.model_dump(exclude_none=True)
+            ):
+                raise ValueError(
+                    "HUDRuntime cannot honor this task's declared GPU/limits on an "
+                    "already-deployed env; run it on a placement that provisions them"
+                )
+            softly_ignored = task.runtime_config.model_dump(exclude_none=True, exclude={"image"})
+            if softly_ignored and not self._warned_unsupported_config:
+                self._warned_unsupported_config = True
+                logger.warning(
+                    "HUDRuntime cannot honor task runtime_config %s on an "
+                    "already-deployed env; rollouts proceed on the platform's "
+                    "defaults",
+                    sorted(softly_ignored),
+                )
         api_key = sdk_settings.api_key
         if not api_key:
             raise RuntimeError("HUD runtime tunnel requires HUD_API_KEY")

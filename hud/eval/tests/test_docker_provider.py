@@ -65,6 +65,9 @@ def _port_behavior_for_windows(port_behavior: str) -> str:
     raise ValueError(f"unsupported port_behavior: {port_behavior!r}")
 
 
+SEC = "--security-opt seccomp=unconfined --security-opt systempaths=unconfined"
+
+
 async def _docker_via(fake_exe: Path, *args: str, check: bool = True) -> tuple[str, str]:
     proc = await asyncio.create_subprocess_exec(
         str(fake_exe),
@@ -346,7 +349,7 @@ async def test_acquisition_publishes_ephemeral_port_and_removes_container(
     async with provider(_row()) as runtime:
         assert runtime.url == "tcp://127.0.0.1:43210"
         calls = await _docker_calls(docker_log)
-        assert calls[0] == "run --detach -e X=1 --publish 127.0.0.1::8765 img:tag"
+        assert calls[0] == f"run --detach {SEC} -e X=1 --publish 127.0.0.1::8765 img:tag"
         assert calls[1] == "port cid-42 8765"
 
     assert (await _docker_calls(docker_log))[-1] == "rm --force cid-42"
@@ -372,7 +375,7 @@ async def test_runtime_config_supplies_image_and_resources(
 
     calls = await _docker_calls(docker_log)
     assert calls[0] == (
-        "run --detach --cpus 2 --memory 4096m --gpus 1 --publish 127.0.0.1::8765 img:firefox"
+        f"run --detach {SEC} --cpus 2 --memory 4096m --gpus 1 --publish 127.0.0.1::8765 img:firefox"
     )
 
 
@@ -395,7 +398,7 @@ async def test_task_runtime_config_overrides_default_image(
         )
 
     assert (await _docker_calls(docker_log))[0] == (
-        "run --detach --cpus 2 --memory 4096m --publish 127.0.0.1::8765 img:task"
+        f"run --detach {SEC} --cpus 2 --memory 4096m --publish 127.0.0.1::8765 img:task"
     )
 
 
